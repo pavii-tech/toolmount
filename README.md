@@ -1,222 +1,207 @@
-# mcpfs
+# toolmount
 
-Expose one or more MCP servers as a read-only filesystem. Mount it locally with Linux FUSE or serve it to a Linux guest over vhost-user virtio-fs. Open resource and skill files with normal Unix tools. Run each mounted tool as a shell command with named options or JSON input.
+toolmount turns the tools of your MCP servers into files in one Linux folder. An AI agent with a shell can then search the tools, call them like normal commands, and combine many calls in one small program.
 
-**mcpfs is a developer demo and is not production ready. Only use it with MCP servers you trust.** Mounting a server processes its catalog immediately, before you open a file or run a tool. A slow or faulty server can delay startup for every server on the same mount.
+> toolmount is a modified version of [openai/mcpfs](https://github.com/openai/mcpfs) (Apache-2.0). It is not an OpenAI product, and OpenAI does not endorse it. [CHANGES.md](CHANGES.md) lists every change. The commands and crates keep their original names, so you will type `mcpfs-fusefs`.
 
-## Build
+**This is a developer demo, not ready for production. Only connect MCP servers you trust.**
 
-From the repository root on Linux, build all three binaries with Rust and Cargo. The TLS backend needs a C compiler, `pkg-config`, and OpenSSL development headers.
+## The problem it solves
+
+An agent that is connected to several MCP servers often gets every tool description in its context, before it does any work. Each tool result goes into the context too, also when the agent only needs one number from it. Both cost tokens, and every extra step takes time.
+
+With toolmount the agent only looks up the tools it needs. Large results can stay in a program, and only the answer comes back.
+
+**Use it when**
+
+- your agent can run shell commands on Linux
+- you have many tools, or several MCP servers
+- tasks need many results: paging through lists, joining two sources, adding things up
+
+**Do not use it when**
+
+- the agent has no shell, or you are not on Linux
+- you have a handful of tools and simple questions: plain MCP is less to set up
+- you do not trust the servers, or you need a sandbox
+
+## How it works
+
+1. You start toolmount with a list of MCP servers. It asks each one what it offers, once.
+2. It shows the result as a read-only folder. Each tool is a file you can run.
+3. The agent runs `search` to find a tool and see how to call it.
+4. For one call, it runs the tool's file. For many calls, it sends one Python program to `run`.
+5. toolmount passes each call to the right MCP server and prints the answer.
+
+![An AI agent sends commands to a Linux shell. The shell uses search, the tool files and run in the mounted folder. The folder passes MCP calls to three servers: shop, support and projects.](docs/how-it-works.png)
+
+## Quick start
+
+You need Linux with FUSE 3 (`fusermount3` and access to `/dev/fuse`), Bash, Python 3.9 or newer, Rust with Cargo, a C compiler, `pkg-config` and the OpenSSL development headers.
+
+Build it:
 
 ```sh
 cargo build --workspace --locked --release
 ```
 
-The binaries are `target/release/mcpfs-fusefs` (local mounts), `target/release/mcpfs-virtiofs` (VM backend), and `target/release/mcpfs` (guest helper).
+On a machine with little memory, put `CARGO_BUILD_JOBS=2` in front. With four jobs and 1.5 GB, linking the tests ran out of memory here.
 
-## Examples
-
-To try mcpfs on a FUSE-capable host, run the single-server demo. It mounts the bundled Python fixture, reads a resource and a skill, invokes a tool, and unmounts on exit.
+Mount the two small test servers that come with this repository. The command stays in the foreground:
 
 ```sh
-./examples/fuse-single/run.sh
+mkdir -p /tmp/mytools
+target/release/mcpfs-fusefs mount /tmp/mytools \
+  --server alpha stdio:// --command python3 "$PWD/tests/mcp_server.py" --fixture-name alpha \
+  --server beta stdio:// --command python3 "$PWD/tests/mcp_server.py" --fixture-name beta
 ```
 
-| Adapter | One MCP server | Multiple MCP servers |
-| --- | --- | --- |
-| FUSE | [fuse-single](examples/fuse-single/README.md) | [fuse-multi](examples/fuse-multi/README.md) |
-| QEMU virtio-fs | [qemu-single](examples/qemu-single/README.md) | [qemu-multi](examples/qemu-multi/README.md) |
+In a second terminal:
 
-## Mount with FUSE
-
-Run these commands from the repository root on Linux. For an unprivileged mount, the user needs access to `/dev/fuse` and the FUSE 3 `fusermount3` helper. The mounted tool scripts use Bash.
-
-```bash
-mkdir -p /tmp/openai-docs
-target/release/mcpfs-fusefs mount https://developers.openai.com/mcp /tmp/openai-docs
-```
-
-The mount runs in the foreground. In another terminal, read the tool's manual, run a search, and unmount it.
-
-```bash
-ls /tmp/openai-docs/tools
-/tmp/openai-docs/tools/list_api_endpoints --help
-/tmp/openai-docs/tools/list_api_endpoints
-/tmp/openai-docs/tools/search_openai_docs --pretty --query 'Responses API streaming' --limit=1
-fusermount3 -u -- /tmp/openai-docs
-```
-
-This example uses the public documentation server. [OpenAI Docs MCP](https://developers.openai.com/learn/docs-mcp)
-
-| Server | Arguments after `mount` |
-| --- | --- |
-| Streamable HTTP, including request-scoped SSE | `https://host.example/mcp /tmp/mcp` |
-| Local stdio, including authenticated bridges | `stdio:// /tmp/mcp -- program arg1 arg2` |
-| Concrete resource from a template or an unlisted URI | `https://host.example/mcp /tmp/mcp --resource 'records://team/42'` |
-
-For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it. Stdio launches the supplied argv directly.
-
-### Recommendation
-
-Use an `https://` endpoint whenever you supply a bearer token, whether through `MCPFS_BEARER_TOKEN` or a named server's `--bearer-token-env` option. With `http://`, mcpfs sends the token in the clear.
-
-### Mount multiple servers
-
-```bash
-mkdir -p /tmp/mcp
-target/release/mcpfs-fusefs mount /tmp/mcp \
-  --server docs https://developers.openai.com/mcp \
-  --server local stdio:// --command /path/to/mcp-server
-```
-
-Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
-
-The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
-
-## Serve a virtio-fs share
-
-Install the `mcpfs` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.
-
-```bash
-socket="$XDG_RUNTIME_DIR/mcpfs.sock"
-target/release/mcpfs-virtiofs \
-  --guest-helper /usr/local/bin/mcpfs --uid 1000 --gid 1000 \
-  https://developers.openai.com/mcp "$socket"
-```
-
-Pass the socket to a VMM's vhost-user virtio-fs device. For QEMU, these options add the device with the tag `mcpfs` to a VM configured with 2 GiB of RAM. Adjust the guest UID, GID, and memory size to fit your VM.
-
-```text
--object memory-backend-memfd,id=mem,size=2G,share=on
--machine memory-backend=mem
--chardev socket,id=mcpfs,path=/path/to/mcpfs.sock
--device vhost-user-fs-pci,chardev=mcpfs,tag=mcpfs
-```
-
-Inside the guest, run `mount -t virtiofs -o ro mcpfs /mnt/mcp`. The backend uses the same single-server and named-server arguments as the FUSE CLI, with a socket path in place of the mountpoint. The guest UID and GID default to the daemon's effective IDs. A process that can execute the mounted tools can act with the backend's MCP credentials. [QEMU vhost-user backends](https://www.qemu.org/docs/master/system/devices/virtio/vhost-user.html)
-
-Each daemon serves one VMM connection with a high-priority queue and a single request queue. Start a new daemon for a new connection. The guest validation used QEMU with shared memory and an externally managed socket.
-
-For a resource whose size is learned on open, guest programs that use `sendfile` can see the initial zero size until the kernel refreshes its attributes. A direct read, such as `dd if=/mnt/mcp/resources/example`, fetches the bytes immediately.
-
-## Crates
-
-- `mcpfs` provides the common tool and search commands and the helper binary for guests.
-- `mcpfs-fusefs` adapts the VFS to a local Linux FUSE mount.
-- `mcpfs-virtiofs` adapts the VFS to guest filesystem requests on vhost-user queues.
-- `mcpfs-vfs` owns MCP sessions, the namespace, resource and skill caches, open file handles, and tool result selection.
-- `mcpfs-ioctl` maps the VFS to the Linux tool invocation ABI used by both adapters.
-
-## Files and names
-
-For a server advertising `foo://a/b/c`, a `demo` skill, and a `do_stuff` tool:
-
-```text
+```console
+$ ls /tmp/mytools
+alpha
+beta
+resources
+run
 search
-resources/foo/a/b/c
-resources/skill/demo/SKILL.md
-skills/demo/SKILL.md
-skills/demo/references/guide.txt
-tools/do_stuff
+skills
+tools
+
+$ /tmp/mytools/tools/beta_only --foo 9
+{"fixture":"beta:beta_only","foo":9}
+
+$ /tmp/mytools/run <<'END'
+a = call("alpha:do_stuff", foo=7)
+b = call("beta:do_stuff", foo=8)
+print(a["foo"] + b["foo"])
+END
+15
+
+$ fusermount3 -u /tmp/mytools
 ```
 
-- **Resources** use cached bytes on open when available. A text response becomes UTF-8, a blob becomes its decoded bytes, and a multipart reply becomes a JSON array preserving the individual content blocks. An open fd keeps a consistent copy across seeks and partial reads. Until a file is opened, its size comes from the listing, or is zero if the server supplied none.
-- **Skills** use the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/). The driver follows paginated manifests, verifies advertised SHA-256 digests and sizes on open, and enumerates dynamic skills through `resources/directory/read` where available. Listed `skill://` resources are also visible under `skills/`. An extension-declared skill with another URI scheme lives at `skills/~scheme/<scheme>/…`. All skill files are ordinary, non-executable data.
-- **Tools** are executable Bash scripts. Open one as text to read its name, description, and schemas in comments above the executable logic. Pass `--help` to print that information. Invocations write their result to stdout. A tool error, protocol error, or invalid input yields a nonzero exit.
-- **Names** preserve URI scheme, authority, and slash-separated path. Unsafe bytes, a literal percent or tilde, and dot segments use uppercase percent encoding. Empty components use `~empty`. Non-hierarchical URIs use `~opaque`. Query strings and fragments stay on the final component after `~suffix`. If a resource is also a parent (e.g. `foo://a/b` and `foo://a/b/c`), its own bytes live at `resources/foo/a/b/~value`. Overlong components and paths use SHA-256 names. The original URI and tool name are available as xattrs.
-- **Discovery** runs once per server and follows pagination. Each of `resources/`, `skills/`, and `tools/` appears when it contains an entry. Remount to refresh names. Repeat `--resource URI` for concrete template instances. Prompts, sampling, interactive elicitation, and interactive OAuth flows have no filesystem mapping.
+For your own servers, replace the `--server` parts:
 
-Discovery reserves space for up to 262,144 projected nodes across all servers in the mount. Each path reserves space for its parent directories and any merged view, so shared prefixes can make the estimate larger than the final inode count. If the catalog exceeds the limit, the mount fails during discovery.
+- a remote server: `--server NAME https://host.example/mcp`
+- a local program: `--server NAME stdio:// --command program arg1 arg2`
 
-All servers in a mount share a 64 MiB catalog budget. Discovery estimates the size of decoded entries and pagination cursors, and counts filesystem entries, generated tool scripts, and the search index against the same budget. If the catalog exceeds the budget, the mount fails to start. Total process memory can be higher while responses are in flight or temporary data is being built.
+Then tell your agent where the folder is, for example: "Tools are in /tmp/mytools. `/tmp/mytools/search WORD` finds them."
 
-### Search the catalog
+Tokens, single-server mounts, virtual machines and every option are in the [reference](docs/reference.md).
 
-```bash
-/tmp/mcp/search 'streaming'
-/tmp/mcp/search --tools 'OpenAPI'
-/tmp/mcp/search --resources --skills 'reference'
+## What we changed
+
+The examples below are real output from a mount with three made-up servers (shop, support, projects) and 60 tools. Those servers belong to our test setup and are not in this repository.
+
+### 1. `search` shows how to call what it finds
+
+The original prints only the path, so the agent has to open the file or its help next. This version adds the options, the shape of the result and one sentence:
+
+```console
+$ ./search --tools "list orders"
+tools/list_orders [--customer_id string] [--date_from string] [--date_to string] [--page integer] [--page_size integer] [--status pending|paid|shipped|delivered|cancelled] -> {items: [{customer_id, date, id, status, total_cents}], page, pages, total}
+  List orders, oldest first, optionally filtered by status, customer or order date.
 ```
 
-`search` matches a case-insensitive literal substring against names and advertised descriptions. It prints one path relative to the mount root per match. Scope flags can be combined, and the default searches all three namespaces. On a multi-server mount it prints paths from the merged views. Skills resolve to their `SKILL.md` files. Search reads the catalog snapshot locally, so it can run without making an MCP request. An empty result succeeds with no output.
+After the matches it also prints a short hint about `run`, left out here. `--paths` gives the original output: `tools/list_orders`.
 
-### Tool arguments
+![A search for "list orders" gives three things: the name to call, the options to pass, and the shape of the result.](docs/search.png)
 
-Each tool's embedded help is limited to 64 KiB. If detailed help exceeds the limit, `--help` shows a short usage message. Named options have a separate limit. If their table is too large, pass a JSON object as an argument or on stdin.
+### 2. `--help` is shorter
 
-These three commands send the same input to the search tool.
+`tools/list_orders --help` prints the description, one usage line, the options and the result: 945 characters instead of 1,245. No part of the schema is dropped. `--help=full` prints the original page.
 
-```bash
-tool=/tmp/openai-docs/tools/search_openai_docs
-"$tool" --query 'Responses API streaming' --limit=1
-printf '%s\n' '{"query":"Responses API streaming","limit":1}' | "$tool"
-"$tool" '{"query":"Responses API streaming","limit":1}'
+### 3. `run`: many calls in one program
+
+`run` takes a Python program in which every tool is a function. This one asks two servers which gold customers in France have an open support ticket:
+
+```console
+$ ./run <<'END'
+def every(tool, **filters):
+    first = tool(page=1, page_size=50, **filters)
+    rest = each(lambda n: tool(page=n, page_size=50, **filters), range(2, first["pages"] + 1))
+    return [row for page in [first, *rest] for row in page["items"]]
+
+gold = every(tools.list_customers, country="FR", tier="gold")
+waiting = {t["customer_id"] for t in every(tools.list_tickets, status="open")}
+for c in gold:
+    if c["id"] in waiting:
+        print(c["id"], c["name"])
+END
+C-1005 Olga Garcia
+C-1010 Jonas Eklund
+C-1139 Hugo Jensen
+C-1156 Sami Petrov
+C-1159 Olga Novak
 ```
 
-Both `--name VALUE` and `--name=VALUE` work. String fields preserve their text, including leading zeroes. Pass numbers, booleans, nulls, arrays, and objects as JSON values. For example, `--items '[1,2]'` passes an array. Use `--name=--literal` for a value beginning with two dashes. For a field with no declared type, valid JSON becomes a JSON value and other text becomes a string.
+The program made four tool calls. Their results are 26,528 bytes together. The agent sees 95 bytes.
 
-For fields whose types depend on a schema pattern, reference, or conditional branch, pass a JSON object if help gives no named option.
+![Top: the agent makes four separate calls, for customers and three pages of tickets. Bottom: the agent makes one call to a run program, which gets the customers and tickets and joins them.](docs/calls-vs-run.png)
 
-With no arguments, a tool reads a JSON object from stdin. On a terminal it prompts you to enter JSON and press Ctrl-D. For a plain object schema with no declared parameters, such as `list_api_endpoints`, running the tool on a terminal or with empty stdin sends `{}`. Piped JSON still passes through. An explicit `-` always requires JSON on stdin.
+- `tools.NAME(arg=value)` calls a tool. `call("NAME", arg=value)` does the same for names that are not valid in Python.
+- `each(function, items)` makes up to eight calls at the same time and keeps the order.
+- A failed tool raises `ToolError` with the server's message.
 
-A successful call prints `structuredContent` when present, including an explicit `null`. Otherwise it prints the `content` array. When that array contains only one unannotated text block, the script prints the text body verbatim. Tool and RPC errors print their JSON diagnostics.
+## Results
 
-JSON output defaults to one compact line. Add `--pretty` to indent it, or `--pretty=false` to select compact output. Both JSON modes preserve newlines inside strings as JSON escapes and end the document with a newline. Plain text keeps its original line endings.
+We compared this version with the original on twelve tasks and 60 made-up tools, using Claude Haiku 5.5 and Claude Sonnet. That is 336 runs, and a script checked every answer. The plan was written down before the first run.
 
-Use `--` before a tool field named `help` or `pretty`. For example, `--pretty -- --pretty=false` indents output while sending `{"pretty":false}`, and `-- --help=topic` sends `{"help":"topic"}`.
+**Correct answers did not get worse: every answer was right in both versions.** The agent also needed fewer tool calls.
 
-### Mount cache
+| Average per task | Haiku, original | Haiku, toolmount | Sonnet, original | Sonnet, toolmount |
+| --- | --- | --- | --- | --- |
+| Right answers | 96 of 96 | 96 of 96 | 72 of 72 | 72 of 72 |
+| Tool calls by the agent | 4.41 | **3.25** (26% fewer) | 3.29 | **2.51** (24% fewer) |
+| Tokens | 33,700 | **23,080** (32% fewer) | 21,080 | **16,720** (21% fewer) |
+| Cost, USD | 0.00191 | **0.00129** (33% lower) | 0.0168 | **0.0128** (24% lower) |
 
-Each server keeps up to 256 entries and 16 MiB of resource and skill contents and MIME metadata in memory. Entries live for up to 30 seconds. A resource's shorter `ttlMs` takes precedence, including zero. Discovery builds each distinct skill file once per server. Its paths under `resources/` and `skills/` are hard links to the same inode. Repeated manifest declarations must agree on the file's digest and size. Each open file keeps its own snapshot across expiry and invalidation.
+One tool call here is one shell command sent by the agent. One command can reach several MCP tools, for example through `run`. We did not count the requests that reached the servers. Tokens are input, cache and output together.
 
-The driver updates a resource's modification time when an open observes different bytes. Reads of identical bytes preserve that timestamp. Attribute lookups use the last observed metadata without fetching the resource.
+Tool calls by the agent, for each kind of task:
 
-Every tool invocation sends a separate MCP request. A tool call clears its server's cached resource and skill contents when it finishes. When a server supports resource subscriptions, the mount watches up to eight recently read, cacheable URIs per server. A resource update evicts that URI, and a resource list change clears the server's cache. The TTL governs freshness when a resource has no active watch. Remount to refresh names and tool schemas.
+| Kind of task | Haiku, original | Haiku, toolmount | Sonnet, original | Sonnet, toolmount |
+| --- | --- | --- | --- | --- |
+| Look up one thing | 3.8 | 2.7 | 3.0 | 2.0 |
+| Filter a list | 3.6 | 2.4 | 3.0 | 2.0 |
+| Join two sources | 5.1 | 3.6 | 3.0 | 2.2 |
+| Loop over many items | 5.2 | 3.8 | 3.2 | 2.1 |
+| Handle an error | 4.1 | 3.0 | 3.0 | 2.9 |
+| Change something | 4.8 | 4.0 | 4.6 | 3.9 |
 
-### Extended attributes
+### What these numbers do not show
 
-| Attribute | Value |
-| --- | --- |
-| `user.mcp.uri` | Original resource or skill-file URI |
-| `user.mcp.mime_type` | Advertised MIME, updated by a read response when supplied |
-| `user.mcp.name`, `user.mcp.description` | Advertised tool or resource name and optional description |
-| `user.mcp.input_schema`, `user.mcp.output_schema` | JSON schemas; output schema when advertised |
-| `user.mcp.frontmatter`, `user.mcp.digest` | Advertised skill entry metadata and per-file digest, where supplied |
+- **No proof of better answers.** Both versions already got every task right. So the test shows no loss on these tasks, but it cannot show a gain.
+- **One test set.** The tools are made up and the servers are local and fast. Your numbers will differ. If we allow for other tasks of the same kinds, the token saving is somewhere between 18% and 44% with Haiku, and between 14% and 27% with Sonnet.
+- **`run` helps with joins and loops, not with everything.** By itself it did nothing for quick lookups.
+- **`run` made error tasks worse with Haiku.** They used about 11% more tokens than our version without `run`. They still used fewer than the original.
+- **The original can win.** On one error task Sonnet used about 2,100 tokens more with toolmount. In an earlier, smaller test, so did a quick lookup, by about 2,000 tokens. That test showed smaller savings overall: 23% with Haiku and 11% with Sonnet.
 
-`getfattr -d -m '^user\.mcp\.' PATH` lists metadata. Linux limits individual xattrs to 64 KiB.
+## Security
 
-## Invocation ABI
+- **`run` is not a sandbox.** The program is ordinary Python with your user's rights. Anyone who can run the mounted tools can also do whatever your MCP servers allow.
+- **"Read-only" is about the files.** The tools themselves can still change data on the servers.
+- **Only connect servers you trust.** Their names and descriptions are read as soon as you mount them, and they end up in front of your agent.
+- **Use `https://` when you use a token.** With `http://` it is sent in the clear.
 
-Help is embedded in each script as literal data. Bash builtins handle help and split command-line options. The same local mcpfs binary encodes the values as one JSON object and opens the mounted script read-only. The daemon selects the tool by inode. Keep the binary at its original path while mounted.
+Not tested: `run` inside a virtual machine over virtio-fs, and `run` on Python 3.9, the oldest version it is written for. We tested on Debian 13 (arm64) with Python 3.13.
 
-| ioctl | Linux encoding | Operation |
-| --- | --- | --- |
-| APPEND | `_IOW('M', 0x70, char[4096])` | Append up to 4,092 JSON bytes. The first four bytes are a little-endian length. |
-| RUN | `_IO('M', 0x71)` | Seal the arguments and resolve one invocation. Returns 1 for JSON success, 2 for a tool or RPC error, and 3 for verbatim text encoded as a JSON string. Older daemons return 0 with the status in the result JSON. |
-| NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. A zero length means EOF. |
+## Run the tests
 
-The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after five seconds without a response. A timed-out tool may already have changed remote state. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
-
-Tool invocations and resource fetches run independently of the FUSE request dispatcher. Directory listings, metadata, and reads from open files can proceed while an MCP request is pending. The server determines how it handles concurrent requests.
-
-Each virtio-fs connection admits up to eight deferred opens and eight tool calls at once. It supports up to 1,024 open files, 64 MiB of open resource snapshots, and a separate 64 MiB for buffered tool input and output. A resource snapshot counts against the limit for each open handle, even when it shares cached bytes. The guest receives `EAGAIN` when deferred work slots are full, `EMFILE` when the open-file limit is reached, and `ENOSPC` when a byte budget is exhausted. Closing a file releases its snapshot and any unread tool output. Draining tool output also frees its buffer. `RUN` can return `ENOSPC` after the remote tool has executed if there is insufficient room to buffer its result.
-
-## Tests
-
-The test suite starts its own MCP servers with Python 3. Run the workspace tests and Rust checks from the repository root.
-
-```bash
+```sh
 cargo test --workspace --locked
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-The virtio-fs integration test sends filesystem operations and a tool invocation through shared guest memory and real vhost-user queues. It runs without a VM. Run the live FUSE test separately on a host with `/dev/fuse` and `fusermount3`.
+The live test needs `/dev/fuse` and `fusermount3`:
 
-```bash
+```sh
 cargo test --locked -p mcpfs-fusefs --test linux_mount -- --ignored
 ```
 
-## License
+The last full run passed: 78 workspace tests and 2 live mount tests, plus the format and clippy checks.
 
-Copyright (c) 2026 OpenAI. mcpfs is licensed under the [Apache License, Version 2.0](LICENSE).
+## Licence
+
+[Apache License 2.0](LICENSE), the same as the original. Original work: Copyright 2026, OpenAI, see [NOTICE](NOTICE). Changed files are marked and listed in [CHANGES.md](CHANGES.md).
