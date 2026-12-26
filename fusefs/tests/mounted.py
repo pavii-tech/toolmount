@@ -1,3 +1,4 @@
+# Modified from openai/mcpfs (Apache-2.0); see CHANGES.md.
 """Exercise the Linux kernel FUSE ABI through ordinary filesystem syscalls."""
 
 import concurrent.futures
@@ -22,7 +23,9 @@ def invoke(path, value, *, expected=0):
 
 
 def run_search(root, *args):
-    return subprocess.check_output([root / "search", *args], text=True, timeout=10).splitlines()
+    # Modified from openai/mcpfs: paths only, as these checks expect.
+    command = [root / "search", "--paths", *args]
+    return subprocess.check_output(command, text=True, timeout=10).splitlines()
 
 
 def check_search(root, request_log):
@@ -42,8 +45,43 @@ def check_search(root, request_log):
     assert request_log.read_bytes() == before
 
 
+def run_program(root, program):
+    return subprocess.run(
+        [root / "run"], input=program, text=True, capture_output=True, timeout=60
+    )
+
+
+def check_run(root):
+    assert os.access(root / "run", os.X_OK)
+    result = run_program(
+        root,
+        """
+print(tools.lookup(value="one")["value"], call("bad/tool"))
+try:
+    tools.fail()
+except ToolError as error:
+    print("caught", error)
+print([r["foo"] for r in each(lambda n: tools.lookup(foo=n), range(20))])
+print(repr(tools.result_format(value="text")))
+big = "x" * 150_000
+assert tools.lookup(value=big) == {"value": big}
+print(big)
+tools.fail()
+""",
+    )
+    assert result.returncode == 1, result.stderr
+    assert result.stderr == "line 12: tools.fail()\nToolError: fail\n", result.stderr
+    assert result.stdout.splitlines() == [
+        "one {}",
+        "caught fail",
+        str(list(range(20))),
+        repr("first\nsecond\r\nlast"),
+        "x" * 150_000,
+    ]
+
+
 def check(root, call_log, request_log):
-    assert sorted(p.name for p in root.iterdir()) == ["resources", "search", "skills", "tools"]
+    assert sorted(p.name for p in root.iterdir()) == ["resources", "run", "search", "skills", "tools"]
     assert root.stat().st_nlink == 5
     assert (root / "tools").stat().st_nlink == 2
     check_search(root, request_log)
@@ -102,6 +140,7 @@ def check(root, call_log, request_log):
     else:
         raise AssertionError("could write to mounted tool")
     check_cache(root, call_log)
+    check_run(root)
 
 
 def check_tool_cli(tool, call_log):
@@ -288,6 +327,25 @@ def check_concurrent_requests(root, gate):
         assert (root / "resources/foo/a/b/c").read_text() == "foo://a/b/c\n"
         assert invoke(lookup, {"foo": 2}) == {"foo": 2}
 
+    # `run` must let other calls proceed while one waits for the server.
+    program = f"""
+import pathlib, time
+gate = pathlib.Path({str(gate)!r})
+def step(n):
+    if n == 0:
+        return tools.do_stuff(foo=1)
+    while not (gate / "started").exists():
+        time.sleep(0.01)
+    other = tools.lookup(foo=n)
+    (gate / "release").touch()
+    return other
+print(each(step, [0, 1]))
+"""
+    result = run_program(root, program)
+    assert result.stdout == "[{'foo': 1}, {'foo': 1}]\n", result.stderr
+    (gate / "started").unlink()
+    (gate / "release").unlink()
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         held = pool.submit(invoke, tools / "do_stuff", {"foo": 1})
         try:
@@ -311,6 +369,7 @@ def check_merged_catalog(root):
         "resources",
         "skills",
         "search",
+        "run",
     }
     assert set(run_search(root, "--tools", "do_stuff")) == {
         "tools/alpha:do_stuff",
@@ -412,7 +471,7 @@ def main():
             assert os.listdir(root / "resources/wide/fixture") == wide_names
             check(root, call_log, request_log)
         with mounted(Path(tmp) / "tools-only", server_args=("--tools-only",)) as root:
-            assert {p.name for p in root.iterdir()} == {"search", "tools"}
+            assert {p.name for p in root.iterdir()} == {"run", "search", "tools"}
             assert not (root / "resources").exists() and not (root / "skills").exists()
         with mounted(Path(tmp) / "empty", server_args=("--empty-lists",)) as root:
             assert {p.name for p in root.iterdir()} == {"search"}

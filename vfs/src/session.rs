@@ -1,3 +1,4 @@
+// Modified from openai/mcpfs (Apache-2.0); see CHANGES.md.
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -265,6 +266,7 @@ pub(crate) async fn start_servers(
     };
     let tree = tree.and_then(|mut tree| {
         tree.add_search(&helper)?;
+        tree.add_run()?;
         Ok(tree)
     });
     match tree {

@@ -1,4 +1,6 @@
+// Modified from openai/mcpfs (Apache-2.0); see CHANGES.md.
 mod help;
+mod signature;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -9,6 +11,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
 use crate::MAX_TOOL_INPUT;
+pub(crate) use help::visible;
+pub(crate) use signature::signature;
 
 // Use literal shell words for paths and case patterns, including quotes.
 pub(crate) fn shell_word(script: &mut Vec<u8>, bytes: &[u8]) {

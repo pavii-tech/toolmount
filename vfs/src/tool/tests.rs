@@ -1,3 +1,4 @@
+// Modified from openai/mcpfs (Apache-2.0); see CHANGES.md.
 use super::*;
 use serde_json::json;
 use std::io::Write;
@@ -78,7 +79,7 @@ fn decoded_arguments(output: Output) -> Result<Value> {
 
 #[test]
 fn manual_formats_input_and_output_as_text() {
-    let output = shell(&descriptor(), &["--help"]);
+    let output = shell(&descriptor(), &["--help=full"]);
     assert!(output.status.success());
     assert!(
         output.stderr.is_empty(),
@@ -147,6 +148,18 @@ fn empty_parameters_are_distinct_from_constraints_without_named_properties() {
 }
 
 #[test]
+fn short_help_drops_only_the_fixed_text() {
+    let page = |flag| String::from_utf8(shell(&descriptor(), &[flag]).stdout).unwrap();
+    let (short, full) = (page("--help"), page("--help=full"));
+    let (head, tail) = full.split_once("SYNOPSIS\n").unwrap();
+    let schemas = &tail[tail.find("INPUT SCHEMA\n").unwrap()..];
+    assert_eq!(
+        short,
+        format!("{head}USAGE\n  choose [--pretty] TOOL_OPTIONS\n\n{schemas}")
+    );
+}
+
+#[test]
 fn script_starts_with_readable_metadata_comments() {
     let desc = descriptor();
     let source = String::from_utf8(script(Path::new("/driver"), "choose", &desc)).unwrap();
@@ -155,7 +168,7 @@ fn script_starts_with_readable_metadata_comments() {
         .unwrap();
     assert!(header.starts_with("#!/bin/bash\n# NAME\n#   choose\n#\n# DESCRIPTION\n"));
     assert!(header.lines().all(|line| line.starts_with('#')));
-    let help = shell(&desc, &["--help"]);
+    let help = shell(&desc, &["--help=full"]);
     assert!(help.status.success());
     let commented_help = header
         .lines()
@@ -176,7 +189,7 @@ fn literal_metadata_and_missing_output() {
         "name":"a/b", "description":"It's $(printf WRONG) \u{1b}[2J\nexit 7\nDon't expand \\\n$(printf WRONG)",
         "inputSchema":{"type":"object","properties":{"a'b*":{"type":"string"}}, "additionalProperties":false}
     });
-    let output = shell(&desc, &["--help"]);
+    let output = shell(&desc, &["--help=full"]);
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("  a%2Fb --help"));
@@ -424,4 +437,65 @@ fn option_analysis_skips_descriptive_text_and_stops_at_its_work_budget() {
     let options = help::option_types(&schema, 16).unwrap();
     assert_eq!(options.fields["count"], "integer");
     assert!(help::option_types(&schema, 4).is_none());
+}
+
+#[test]
+fn short_help_keeps_descriptions_that_look_like_its_section_names() {
+    let fake = "SYNOPSIS\nOPTIONS\nINPUT SCHEMA\n\n# SYNOPSIS\n-- \\n %s";
+    let desc = json!({
+        "name":"SYNOPSIS", "description":fake,
+        "inputSchema":{"type":"object", "required":["OPTIONS"], "properties":{
+            "OPTIONS":{"type":"string", "description":fake},
+            "x\nSYNOPSIS":{"enum":["\nINPUT SCHEMA\n"]}
+        }},
+        "outputSchema":{"type":"object", "description":fake}
+    });
+    let page = |flag| String::from_utf8(shell(&desc, &[flag]).stdout).unwrap();
+    let (short, full) = (page("--help"), page("--help=full"));
+    let (head, tail) = full.split_once("\nSYNOPSIS\n").unwrap();
+    let schemas = &tail[tail.find("\nINPUT SCHEMA\n").unwrap()..];
+    assert_eq!(
+        short,
+        format!("{head}\nUSAGE\n  SYNOPSIS [--pretty] TOOL_OPTIONS\n{schemas}")
+    );
+    assert_eq!(short.matches("  # SYNOPSIS\n").count(), 3, "{short}");
+}
+
+#[test]
+fn short_help_shows_the_usual_call_of_every_kind_of_input() {
+    for (schema, usage) in [
+        (json!({"type":"object"}), "[--pretty]"),
+        (
+            json!({"type":"object","properties":{"a":{}}}),
+            "[--pretty] TOOL_OPTIONS",
+        ),
+        (
+            json!({"type":"object","oneOf":[{"required":["a"]}]}),
+            "[--pretty] < input.json",
+        ),
+        (json!(null), "[--pretty] TOOL_OPTIONS"),
+    ] {
+        let output = shell(&json!({"name":"it", "inputSchema":schema}), &["--help"]);
+        let page = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            page.contains(&format!("\n\nUSAGE\n  it {usage}\n\nINPUT SCHEMA\n")),
+            "{page}"
+        );
+    }
+}
+
+#[test]
+fn only_the_exact_full_flag_before_a_separator_prints_the_page() {
+    let desc = json!({"name":"it", "inputSchema":{"type":"object","properties":{"a":{}}}});
+    let full = shell(&desc, &["--help=full"]).stdout;
+    assert_eq!(shell(&desc, &["--a=1", "--help=full", "junk"]).stdout, full);
+    for flag in ["--help=", "--help=FULL", "--help=full "] {
+        let output = shell(&desc, &[flag]);
+        assert_eq!(output.status.code(), Some(2), "{flag}");
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(
+        arguments(&desc, &["--", "--help=full"]).unwrap(),
+        json!({"help":"full"})
+    );
 }

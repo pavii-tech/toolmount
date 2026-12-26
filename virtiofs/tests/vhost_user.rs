@@ -1,3 +1,4 @@
+// Modified from openai/mcpfs (Apache-2.0); see CHANGES.md.
 #![cfg(target_os = "linux")]
 
 use std::ffi::CString;
@@ -505,7 +506,7 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
     let listing = guest.read(Opcode::Readdir, ROOT, fh, 0, 4096)?;
     assert_eq!(
         names(&listing)?,
-        [".", "..", "resources", "search", "skills", "tools"]
+        [".", "..", "resources", "run", "search", "skills", "tools"]
     );
     guest.release(Opcode::Releasedir, ROOT, fh)?;
 

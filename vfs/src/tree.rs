@@ -1,3 +1,4 @@
+// Modified from openai/mcpfs (Apache-2.0); see CHANGES.md.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
@@ -418,11 +419,12 @@ impl Tree {
         for (server, (name, source)) in servers.into_iter().enumerate() {
             ensure!(!name.is_empty(), "server name cannot be empty");
             let label = component(&name);
-            let directory = if NAMESPACES.contains(&name.as_str()) || name == "search" {
-                format!("~server-{name}")
-            } else {
-                label.clone()
-            };
+            let directory =
+                if NAMESPACES.contains(&name.as_str()) || name == "search" || name == "run" {
+                    format!("~server-{name}")
+                } else {
+                    label.clone()
+                };
             ensure!(
                 names.insert(directory.clone()),
                 "duplicate server name: {name}"
@@ -591,6 +593,27 @@ impl Tree {
             Entry {
                 kind: Kind::Search(script.into()),
                 attrs: BTreeMap::from([(MIME, b"text/x-shellscript".to_vec())]),
+                size: 0,
+            },
+        )?;
+        self.nodes[0].sort_children();
+        Ok(())
+    }
+
+    /// Add the `run` program beside `search` when the mount has tools.
+    pub(crate) fn add_run(&mut self) -> Result<()> {
+        if self.nodes[0].child("tools").is_none() {
+            return Ok(());
+        }
+        let script = include_bytes!("run.py");
+        self.bytes.charge(script.len() + b"text/x-python".len())?;
+        self.add_node(
+            ROOT,
+            "run".into(),
+            Entry {
+                // Like search, a read-only executable held in memory.
+                kind: Kind::Search(script.as_slice().into()),
+                attrs: BTreeMap::from([(MIME, b"text/x-python".to_vec())]),
                 size: 0,
             },
         )?;

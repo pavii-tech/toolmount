@@ -1,3 +1,4 @@
+// Modified from openai/mcpfs (Apache-2.0); see CHANGES.md.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
@@ -19,7 +20,7 @@ pub(super) fn json_type(value: &Value) -> &'static str {
 
 // Count visits and string/collection work across the whole tool, including repeated
 // references. The per-hint recursion limit still handles recursive references.
-struct Work(Option<usize>);
+pub(super) struct Work(pub(super) Option<usize>);
 
 impl Work {
     fn charge(&mut self, amount: usize) -> Option<()> {
@@ -104,7 +105,7 @@ fn agreed_type(mut hints: impl Iterator<Item = String>) -> Option<String> {
 
 // Constraints in an allOf apply unconditionally. Leave alternatives, references
 // at the object level, and pattern matching to the server.
-fn clauses<'a>(schema: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
+pub(super) fn clauses<'a>(schema: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
     let mut clauses = vec![schema];
     let mut index = 0;
     while let Some(schema) = clauses.get(index) {
@@ -117,7 +118,7 @@ fn clauses<'a>(schema: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
     Some(clauses)
 }
 
-fn properties<'a>(
+pub(super) fn properties<'a>(
     clauses: &[&'a Value],
     work: &mut Work,
 ) -> Option<BTreeMap<&'a str, Vec<&'a Value>>> {
@@ -246,10 +247,15 @@ impl Write for HelpPage<'_> {
     }
 }
 
-fn visible(text: &str) -> String {
+// Characters that break a line or reorder text without being control characters.
+pub(super) fn is_layout(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(crate) fn visible(text: &str) -> String {
     let mut result = String::new();
     for c in text.chars() {
-        if c.is_control() {
+        if c.is_control() || is_layout(c) {
             write!(result, "\\u{:04x}", c as u32).unwrap();
         } else {
             result.push(c);
@@ -265,7 +271,7 @@ fn line(out: &mut HelpPage, indent: usize, text: &str) -> fmt::Result {
     Ok(())
 }
 
-fn sorted_fields(v: &Value) -> Vec<(&String, &Value)> {
+pub(super) fn sorted_fields(v: &Value) -> Vec<(&String, &Value)> {
     let mut fields: Vec<_> = v.as_object().into_iter().flatten().collect();
     fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
     fields

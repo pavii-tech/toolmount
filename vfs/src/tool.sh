@@ -1,14 +1,30 @@
 # The generator supplies driver, default_stdin and set_value_type.
+# Modified from openai/mcpfs (Apache-2.0).
+# The header holds the full page. The short page replaces SYNOPSIS and OPTIONS
+# with one usage line. Only fixed section names start at column zero.
 show_help() {
-  local line
+  local line skip=
   {
     IFS= read -r line # Shebang.
     while IFS= read -r line; do
       case $line in
-        '# '*) printf '%s\n' "${line:2}" ;;
-        '#') printf '\n' ;;
+        '# '*) line=${line:2} ;;
+        '#') line= ;;
         *) break ;; # End of the header.
       esac
+      if [[ $1 != full ]]; then
+        case $line in
+          SYNOPSIS)
+            IFS= read -r line # The --help form.
+            IFS= read -r line # The usual call.
+            printf 'USAGE\n%s\n\n' "${line:2}"
+            skip=true
+            ;;
+          'INPUT SCHEMA') skip= ;;
+        esac
+        [[ -z $skip ]] || continue
+      fi
+      printf '%s\n' "$line"
     done
   } < "${BASH_SOURCE[0]}"
 }
@@ -26,7 +42,8 @@ while (( $# )); do
   if [[ $local_options == true ]]; then
     case $1 in
       --help) show_help; exit ;;
-      --help=*) usage_error '--help takes no value.' ;;
+      --help=full) show_help full; exit ;;
+      --help=*) usage_error '--help takes no value, or --help=full.' ;;
       --) local_options=false; shift; continue ;;
     esac
   fi
