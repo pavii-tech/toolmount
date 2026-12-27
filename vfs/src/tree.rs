@@ -233,6 +233,9 @@ impl Paths {
         if let Some(text) = desc["description"].as_str() {
             attrs.insert(DESCRIPTION, text.as_bytes().to_vec());
         }
+        if desc["annotations"]["readOnlyHint"] == true {
+            attrs.insert("user.mcp.read_only", b"true".to_vec());
+        }
         Ok(Entry {
             kind: Kind::Tool(Tool {
                 name: name.into(),
@@ -661,6 +664,21 @@ mod tests {
         assert!(component(&"x".repeat(300)).len() <= 255);
         assert!(uri_path(&format!("x://{}", "abc/".repeat(1500))).len() <= 2);
         assert_eq!(component("a/b"), "a%2Fb");
+    }
+
+    #[test]
+    fn only_a_true_read_only_hint_marks_a_tool() {
+        let paths = Paths::default();
+        for (annotations, marked) in [
+            (json!({"readOnlyHint": true}), Some(b"true".to_vec())),
+            (json!({"readOnlyHint": false}), None),
+            (json!({}), None),
+            (json!({"readOnlyHint": "true"}), None),
+        ] {
+            let desc = json!({"inputSchema": {}, "annotations": annotations});
+            let entry = paths.tool_entry("t", &desc, Path::new("mcpfs")).unwrap();
+            assert_eq!(entry.attrs.get("user.mcp.read_only"), marked.as_ref());
+        }
     }
 
     #[test]

@@ -156,6 +156,8 @@ END
 
 `/tmp/mcp/run --help` lists the functions. On a multi-server mount it uses the merged `tools/` directory. `run` is **not a sandbox**: the program is ordinary Python with your rights, and its calls act like running the tools by hand. It needs Python 3.9 or newer where it runs, so virtio-fs guests need Python 3. A server named `run` gets the `~server-` prefix.
 
+If the program stops on an error that it did not catch, `run` also prints which tools had already succeeded and how often, the last such call with its arguments, and which calls have no known outcome. Nothing is undone, so check what changed before you run the program again. Tools that their server marks as read-only are not listed. Calls that start a tool as a shell command are not counted. Nothing extra is printed after `sys.exit`, Ctrl-C or a closed pipe.
+
 ### Tool arguments
 
 Each tool's embedded help is limited to 64 KiB. If detailed help exceeds the limit, `--help` shows a short usage message. Named options have a separate limit. If their table is too large, pass a JSON object as an argument or on stdin.
@@ -196,6 +198,7 @@ Every tool invocation sends a separate MCP request. A tool call clears its serve
 | `user.mcp.uri` | Original resource or skill-file URI |
 | `user.mcp.mime_type` | Advertised MIME, updated by a read response when supplied |
 | `user.mcp.name`, `user.mcp.description` | Advertised tool or resource name and optional description |
+| `user.mcp.read_only` | `true` on a tool whose server sent `readOnlyHint: true`; otherwise absent |
 | `user.mcp.input_schema`, `user.mcp.output_schema` | JSON schemas; output schema when advertised |
 | `user.mcp.frontmatter`, `user.mcp.digest` | Advertised skill entry metadata and per-file digest, where supplied |
 

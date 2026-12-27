@@ -8,8 +8,10 @@ import os
 import select
 import signal
 import sys
+import threading
 import time
 import traceback
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 # Linux ioctl numbers of the invocation ABI. See ioctl/src/lib.rs.
@@ -33,6 +35,11 @@ Example:
   full = each(lambda o: tools.get_order(id=o["id"]), orders)
   print(sum(o["total_cents"] for o in full))
   EOF"""
+
+# What the program has done, for the report when it stops. Tools are kept as their files.
+LOCK = threading.Lock()
+SENT = {}  # calls without a known outcome, oldest first: token -> tool
+DONE = {}  # tool -> (successes, arguments of the last one), the latest success at the end
 
 
 class ToolError(Exception):
@@ -69,11 +76,14 @@ def find(name):
 
 def call(name, /, **args):
     data = json.dumps(args, allow_nan=False, ensure_ascii=False).encode()
-    with open(find(name), "rb", buffering=0) as tool:
+    path, token = find(name), object()
+    with open(path, "rb", buffering=0) as tool:
         for start in range(0, len(data), FRAME - 4):
             chunk = data[start : start + FRAME - 4]
             frame = len(chunk).to_bytes(4, "little") + chunk
             fcntl.ioctl(tool, APPEND, bytearray(frame.ljust(FRAME, b"\0")))
+        with LOCK:
+            SENT[token] = path
         while True:
             try:
                 # An integer argument makes Python release the GIL while the tool runs.
@@ -91,7 +101,14 @@ def call(name, /, **args):
             result += frame[4 : 4 + length]
     value = json.loads(result)
     if status != 2:
+        with LOCK:
+            del SENT[token]
+            DONE[path] = (DONE.pop(path, (0,))[0] + 1, data)
         return value
+    # A tool's own error or a server's refusal changed nothing. Other errors leave that open.
+    if "error" not in value or value["error"]["message"].startswith("Mcp error: "):
+        with LOCK:
+            del SENT[token]
     if "error" in value:
         raise ToolError(value["error"]["message"])
     words = [block["text"] for block in value.get("content", []) if block.get("type") == "text"]
@@ -112,6 +129,41 @@ def stdout_closed():
     poller = select.poll()
     poller.register(1, 0)  # errors and hang-ups are reported without being asked for
     return any(events & (select.POLLERR | select.POLLHUP) for _, events in poller.poll(0))
+
+
+def writes(path):
+    try:
+        return os.getxattr(path, "user.mcp.read_only") != b"true"
+    except OSError:
+        return True
+
+
+def names(counts):
+    words = [f"{os.path.basename(path)} {count}" for path, count in counts.items()]
+    more = f" and {len(words) - 5} more" if len(words) > 5 else ""
+    return ", ".join(words[:5]) + more
+
+
+def report():
+    """Say what was already done, so that running the program again does not repeat it."""
+    with LOCK:
+        sent, done = list(SENT.values()), list(DONE.items())
+    done = {path: entry for path, entry in reversed(done) if writes(path)}
+    unknown = Counter(filter(writes, reversed(sent)))
+    parts = []
+    if done:
+        path, (_, data) = next(iter(done.items()))
+        items = json.loads(data).items()
+        text = ", ".join(f"{repr(key)[1:-1]}={value!r}" for key, value in items)
+        text = text[:120] + "..." if len(text) > 120 else text
+        counts = names({path: count for path, (count, _) in done.items()})
+        parts.append(f"Already done before this error, and not undone: {counts}.")
+        parts.append(f"Last: {os.path.basename(path)}({text}).")
+    if unknown:
+        parts.append(f"Unknown, may have happened: {names(unknown)}.")
+    if parts:
+        print(" ".join(parts), file=sys.stderr)
+        print("Check what changed before running this again.", file=sys.stderr)
 
 
 def main():
@@ -156,6 +208,7 @@ def main():
         print(traceback.format_exception_only(type(error), error)[-1].rstrip(), file=sys.stderr)
         for note in notes:
             print(note, file=sys.stderr)
+        report()
         sys.exit(1)
 
 

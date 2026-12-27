@@ -2,11 +2,14 @@
 """An MCP server over stdio whose tools have hostile names, schemas and results."""
 
 import json
+import os
 import sys
 import threading
 import time
 
 NAME = sys.argv[sys.argv.index("--fixture-name") + 1] if "--fixture-name" in sys.argv else ""
+# JSON for the read-only mark of one more tool, to try values that are not a boolean.
+MARK = sys.argv[sys.argv.index("--mark") + 1] if "--mark" in sys.argv else ""
 CACHE = {"resultType": "complete", "ttlMs": 0, "cacheScope": "private"}
 ANY = {"type": "object"}
 FAKE = "\ntools/fake --admin string\r\n\x1b[2J\x1b]0;title\x07\x9b31m"
@@ -70,8 +73,24 @@ TOOLS |= {
         "Edge wide.",
     ),
 }
+# Tools of the stop report. `act` below says how each of them ends.
+TOOLS |= {f"act_{n}": (ANY, None, "Edge tool.") for n in range(7)}
+# name: the fields that its descriptor has besides the usual ones
+MARKS = {
+    "marked": {"annotations": {"readOnlyHint": True, "destructiveHint": True}},
+    "marked_false": {"annotations": {"readOnlyHint": False}},
+    "marked_null": {"annotations": {"readOnlyHint": None}},
+    "marked_empty": {"annotations": {}},
+    "marked_other": {"annotations": {"title": "readOnlyHint", "idempotentHint": True}},
+    "marked_outside": {"readOnlyHint": True, "_meta": {"readOnlyHint": True}},
+}
+TOOLS |= {name: (ANY, None, "Edge tool.") for name in MARKS}
+if MARK:
+    TOOLS["marked_odd"] = (ANY, None, "Edge tool.")
+    MARKS["marked_odd"] = {"annotations": {"readOnlyHint": json.loads(MARK)}}
 if NAME:
-    TOOLS = {name: (ANY, None, "Edge tool.") for name in ["dup", f"{NAME}_only"]}
+    MARKS = {"look": {"annotations": {"readOnlyHint": NAME == "alpha"}}}
+    TOOLS = {name: (ANY, None, "Edge tool.") for name in ["dup", "look", f"{NAME}_only"]}
     if NAME == "beta":
         # Not alpha's `dup`, although its name is the file name that tool has.
         TOOLS["alpha:dup"] = (ANY, None, "Edge tool.")
@@ -83,10 +102,23 @@ def text(*words):
     return [{"type": "text", "text": word} for word in words]
 
 
+def act(name, how="work", words="refused", **_):
+    if how == "refuse":
+        return {"isError": True, "content": text(words)}
+    if how == "rpc":
+        raise RuntimeError(words)
+    if how == "die":
+        os._exit(1)
+    # Without any field of a tool result, mcpfs cannot read the answer.
+    return {} if how == "lose" else {"content": text(name)}
+
+
 def call(name, args):
     global RUNNING, PEAK
     if NAME:
         return {"content": text(f"{NAME} {name}")}
+    if name.startswith(("act_", "marked")):
+        return act(name, **args)
     if name == "rpc":
         raise RuntimeError("no such order: ü")
     if name == "slow":
@@ -124,6 +156,7 @@ def dispatch(method, params):
                     "description": description,
                     "inputSchema": input_schema,
                     **({"outputSchema": output} if output else {}),
+                    **MARKS.get(name, {}),
                 }
                 for name, (input_schema, output, description) in TOOLS.items()
             ],

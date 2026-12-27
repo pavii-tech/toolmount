@@ -70,7 +70,11 @@ tools.fail()
 """,
     )
     assert result.returncode == 1, result.stderr
-    assert result.stderr == "line 12: tools.fail()\nToolError: fail\n", result.stderr
+    assert result.stderr == (
+        "line 12: tools.fail()\nToolError: fail\n"
+        "Already done before this error, and not undone: result_format 1, bad%2Ftool 1. "
+        "Last: result_format(value='text').\nCheck what changed before running this again.\n"
+    ), result.stderr
     assert result.stdout.splitlines() == [
         "one {}",
         "caught fail",
